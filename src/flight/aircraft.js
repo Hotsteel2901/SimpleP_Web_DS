@@ -76,13 +76,11 @@ export function buildCraftVisual(craft, opts = {}) {
     }
     // 螺旋桨：单独一个可旋转组
     if (def?.isPropeller) {
-      propellers.push({ part, mesh, axis: new THREE.Vector3(1, 0, 0) });
+      propellers.push({ part, mesh, base: mesh.quaternion.clone(), angle: 0 });
     }
     // 起落架收放
-    if (def?.gear) {
-      const pivot = new THREE.Group();
-      pivot.position.set(0, 0, 0);
-      gearGroups.push({ part, mesh, pivot, extension: 1 });
+    if (def?.gear?.(part.size, part.props)?.retractable) {
+      gearGroups.push({ part, mesh, base: mesh.quaternion.clone(), baseY: mesh.position.y });
     }
   }
   return { group, visual, com, controls: controlSurfaces, props: propellers, gears: gearGroups, meshes, totalMass };
@@ -1236,12 +1234,15 @@ export class Aircraft {
     // 螺旋桨旋转
     for (const p of this.propMeshes) {
       const rpm = p.linked ? p.linked.rpm01 : this.controls.throttle * 0.8;
-      p.mesh.rotation.z = (p.mesh.rotation.z + rpm * 60 * (this.propMeshes.length > 1 ? 0.35 : 1)) % TAU;
+      p.angle = (p.angle + rpm * 60 * Math.max(0, dt)) % TAU;
+      p.mesh.quaternion.copy(p.base);
+      p.mesh.rotateZ(p.angle);
     }
     // 起落架收放
     for (const g of this.gearVisuals) {
-      g.mesh.rotation.x = (1 - c.gearT) * 1.4;
-      g.mesh.position.y = (1 - c.gearT) * g.part.size[1] * 0.6;
+      g.mesh.quaternion.copy(g.base);
+      g.mesh.rotateX((1 - c.gearT) * 1.4);
+      g.mesh.position.y = g.baseY + (1 - c.gearT) * g.part.size[1] * 0.6;
     }
   }
 

@@ -19,6 +19,7 @@ dsh-tui-export-*.md
 
 # 运行时产物（只忽略仓库根目录下的，避免误伤 src/build/）
 /dist/
+/dist-offline/
 /build/
 /coverage/
 /.cache/

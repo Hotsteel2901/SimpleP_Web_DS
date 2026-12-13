@@ -6,7 +6,7 @@
  *
  * 设计要点：
  *  - **自带 3D 预览**：独立的 `THREE.WebGLRenderer` + 轨道相机 + 网格地板 + 程序化天空 + 三点布光。
- *    仅在 `open()` 期间、且"画面有变化"时渲染（螺旋桨怠速动画会持续标脏）。
+ *    仅在 `open()` 期间、且画面有变化时渲染；桨叶在机库静止以便选取。
  *  - **预览模型复用 `buildCraftVisual()`**：与真正飞行的飞机完全一致（含可动控制面）。
  *    由于它以质心为原点，这里把 `group.position` 设为质心，使子网格世界坐标 == `part.pos`，
  *    于是选中/拖拽/吸附都能直接用零件坐标，无需换算。
@@ -26,6 +26,7 @@
  * 模块顶层不触碰 document / window。
  */
 import * as THREE from 'three';
+import { repairAttachments, snapSurface } from '../build/workshop-snap.js';
 import {
   CATEGORIES, PART_DEFS, makePart, defaultProps, partMass, partCost, buildPartMesh,
 } from '../build/parts.js';
@@ -75,7 +76,7 @@ const HIT_PX_TOUCH = 28;
 /** 触屏可点区域下限（CSS px） */
 const TOUCH_MIN_PX = 44;
 /** 底部面板高度（vh） */
-const SHEET_COLLAPSED_VH = 38;
+const SHEET_COLLAPSED_VH = 29;
 const SHEET_EXPANDED_VH = 82;
 /** 交互模式 */
 const MODES = ['move', 'rotate', 'view'];
@@ -129,7 +130,8 @@ const EXTRA_CSS = /* css */ `
 /* ---------------- 顶部工具栏 ---------------- */
 .sp2-builder__toolbar{
   position:absolute; left:12px; right:12px; top:10px; z-index:6;
-  display:flex; flex-wrap:wrap; align-items:center; gap:6px;
+  display:flex; flex-wrap:nowrap; align-items:center; gap:6px;
+  overflow-x:auto; scrollbar-width:thin;
   padding:8px 10px;
   background:rgba(10,16,24,.78);
   border:1px solid rgba(0,208,255,.28);
@@ -137,10 +139,12 @@ const EXTRA_CSS = /* css */ `
   backdrop-filter:blur(10px); -webkit-backdrop-filter:blur(10px);
   box-shadow:var(--sp-shadow);
 }
-.sp2-builder__toolbar .sp-btn{ padding:7px 10px; }
-.sp2-builder__spacer{ flex:1 1 24px; }
+.sp2-builder__toolbar .sp-btn{ padding:7px 8px; flex:0 0 auto; white-space:nowrap; }
+body:has(.sp2-builder:not(.sp-hidden)) .sp-toasts{ top:68px; }
+body:has(.sp2-builder:not(.sp-hidden)) .sp-toast{ pointer-events:none; }
+.sp2-builder__spacer{ flex:1 0 0; }
 .sp2-builder__name{
-  width:170px; padding:7px 10px;
+  width:154px; flex:0 0 auto; padding:7px 10px;
   font:inherit; color:var(--sp-text);
   background:rgba(255,255,255,.06);
   border:1px solid rgba(255,255,255,.14); border-radius:var(--sp-radius-sm);
@@ -304,11 +308,14 @@ const EXTRA_CSS = /* css */ `
 .sp2-builder__grid,
 .sp2-builder__modes{ display:none; }
 
+.sp2-builder [hidden]{ display:none !important; }
+.sp2-builder--touch{ --workshop-sheet-rest:clamp(92px, ${SHEET_COLLAPSED_VH}dvh, 180px); }
+
 /* ---------------- 底部面板 ---------------- */
 .sp2-builder--touch .sp2-builder__sheet{
   display:flex; flex-direction:column;
   position:absolute; left:0; right:0; bottom:0; z-index:8;
-  height:${SHEET_COLLAPSED_VH}vh; min-height:180px;
+  height:var(--workshop-sheet-rest);
   background:rgba(8,14,22,.94);
   border-top:1px solid rgba(0,208,255,.32);
   border-radius:14px 14px 0 0;
@@ -437,7 +444,7 @@ const EXTRA_CSS = /* css */ `
 .sp2-builder--touch .sp2-builder__selbar{
   display:flex; align-items:center; gap:8px; flex-wrap:wrap;
   position:absolute; left:8px; right:8px; z-index:9;
-  bottom:calc(${SHEET_COLLAPSED_VH}vh + 8px + env(safe-area-inset-bottom, 0px));
+  bottom:calc(var(--workshop-sheet-rest) + 8px + env(safe-area-inset-bottom, 0px));
   padding:8px 10px;
   background:rgba(10,16,24,.9);
   border:1px solid rgba(0,208,255,.4); border-radius:10px;
@@ -452,7 +459,7 @@ const EXTRA_CSS = /* css */ `
 .sp2-builder--touch .sp2-builder__addbtn{
   display:flex; align-items:center; justify-content:center; gap:8px;
   position:absolute; left:50%; transform:translateX(-50%); z-index:9;
-  bottom:calc(${SHEET_COLLAPSED_VH}vh + 8px + env(safe-area-inset-bottom, 0px));
+  bottom:calc(var(--workshop-sheet-rest) + 8px + env(safe-area-inset-bottom, 0px));
   min-height:52px; padding:12px 22px;
   font:inherit; font-size:15px; font-weight:600; color:#eaf9ff;
   background:linear-gradient(180deg, rgba(0,208,255,.34), rgba(0,208,255,.16));
@@ -608,7 +615,7 @@ export class Builder {
     this._plane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
     /** 指针位置（NaN 表示"未在舞台上移动过"，放置取画面中心） */
     this._hover = { x: NaN, y: NaN, over: false };
-    this._orbit = { target: new THREE.Vector3(0, 0.8, 0), yaw: 0.65, pitch: 0.3, dist: 14 };
+    this._orbit = { target: new THREE.Vector3(0, 0.8, 0), yaw: 2.25, pitch: 0.34, dist: 14 };
 
     /* ---- 触屏布局 ---- */
     this._touchLayout = isTouchDevice();   // 当前是否触屏布局
@@ -758,7 +765,7 @@ export class Builder {
    * @param {object} [craft]
    * @returns {void}
    */
-  open(craft) {
+  open(craft, workshop = null) {
     if (this._disposed) { console.warn('[builder] 已 dispose，忽略 open'); return; }
     this._open = true;
     this.el.classList.remove('sp-hidden');
@@ -771,8 +778,9 @@ export class Builder {
 
     this._ensureRenderer();
     this._loadCraftInternal(craft);
-    this._history.length = 0;
-    this._future.length = 0;
+    this._history = workshop?.history.slice() || [];
+    this._future = workshop?.future.slice() || [];
+    this._selUids = new Set(workshop?.selection || []);
     this._refreshHistoryButtons();
 
     // 键盘 / 尺寸监听
@@ -788,6 +796,10 @@ export class Builder {
     this._applyLayout();
     this.resize();
     this._frameCraft();
+    if (workshop) {
+      this._orbit = { ...workshop.orbit, target: workshop.orbit.target.clone() };
+      this._rebuildHelpers();
+    }
     this._refreshPanels();
     this._refreshStats();
     this._refreshHint();
@@ -795,6 +807,14 @@ export class Builder {
     this.setMode(this._mode, true);
     this._maybeShowTouchHint();
     this._dirty = true;
+  }
+
+  captureSession() {
+    return {
+      history: this._history.slice(), future: this._future.slice(),
+      selection: [...this._selUids],
+      orbit: { ...this._orbit, target: this._orbit.target.clone() },
+    };
   }
 
   /** 关闭：停止渲染并释放 GPU 资源（DOM 保留，可再次 open）。 @returns {void} */
@@ -834,6 +854,8 @@ export class Builder {
       const h = Math.max(1, this._stage.clientHeight || 1);
       this._renderer.setSize(w, h, false);
       this._camera.aspect = w / h;
+      if (this._touchLayout) this._camera.setViewOffset(w, h, 0, Math.round(h * 0.10), w, h);
+      else this._camera.clearViewOffset();
       this._camera.updateProjectionMatrix();
       this._dirty = true;
     } catch (e) { console.warn('[builder] resize 失败', e); }
@@ -849,15 +871,6 @@ export class Builder {
     const d = Number.isFinite(dt) ? clamp(dt, 0, 0.1) : 1 / 60;
     this._time += d;
 
-    // 螺旋桨怠速转动（小动画：让"没变化就不渲染"仍有生气）
-    const props = this._preview?.props;
-    if (props && props.length) {
-      this._spin = (this._spin + d * 7.5) % (Math.PI * 2);
-      for (const p of props) {
-        if (p.mesh) p.mesh.rotation.z = (p.baseRotZ || 0) + this._spin;
-      }
-      this._dirty = true;
-    }
     if (this._dirty) {
       this._dirty = false;
       this._render();
@@ -875,6 +888,7 @@ export class Builder {
     if (!clean) { Toast.push('机型数据无效，已忽略。', { kind: 'warn' }); return; }
     this._pushHistory();
     this._adoptCraft(clean);
+    this._refreshPanels();
     this._refreshHistoryButtons();
   }
 
@@ -894,10 +908,21 @@ export class Builder {
 
   /* ================================================================ 撤销 / 重做 */
 
+  _cycleWorkshopView() {
+    const views = [[2.25, 0.34, '斜视'], [Math.PI, 1.54, '俯视'],
+      [Math.PI / 2, 0, '侧视'], [Math.PI, 0, '正视']];
+    this._viewIndex = ((this._viewIndex || 0) + 1) % views.length;
+    const [yaw, pitch, name] = views[this._viewIndex];
+    this._frameCraft();
+    Object.assign(this._orbit, { yaw, pitch });
+    this._dirty = true;
+    Toast.push(name, { kind: 'info', duration: 950 });
+  }
+
   /** 记录一次撤销快照（必须在改动前调用） @private */
   _pushHistory() {
     try {
-      this._history.push(JSON.stringify(this._craft.parts || []));
+      this._history.push(JSON.stringify(this._craft));
       if (this._history.length > HISTORY_MAX) this._history.shift();
       this._future.length = 0;
     } catch (e) { console.warn('[builder] 快照失败', e); }
@@ -922,9 +947,10 @@ export class Builder {
   undo() {
     if (!this._history.length) { Toast.push('没有可撤销的操作', { kind: 'info', duration: 1400 }); return; }
     try {
-      this._future.push(JSON.stringify(this._craft.parts || []));
+      this._future.push(JSON.stringify(this._craft));
       const snap = this._history.pop();
-      this._craft.parts = Array.isArray(JSON.parse(snap)) ? JSON.parse(snap) : [];
+      this._craft = JSON.parse(snap);
+      this.nameInput.value = this._craft.name;
       this._afterExternalPartsChange();
       Toast.push('已撤销', { kind: 'info', duration: 1200 });
     } catch (e) {
@@ -937,9 +963,10 @@ export class Builder {
   redo() {
     if (!this._future.length) { Toast.push('没有可重做的操作', { kind: 'info', duration: 1400 }); return; }
     try {
-      this._history.push(JSON.stringify(this._craft.parts || []));
+      this._history.push(JSON.stringify(this._craft));
       const snap = this._future.pop();
-      this._craft.parts = Array.isArray(JSON.parse(snap)) ? JSON.parse(snap) : [];
+      this._craft = JSON.parse(snap);
+      this.nameInput.value = this._craft.name;
       this._afterExternalPartsChange();
       Toast.push('已重做', { kind: 'info', duration: 1200 });
     } catch (e) {
@@ -1305,7 +1332,11 @@ export class Builder {
     this.nameInput = el('input', {
       class: 'sp2-builder__name sp2-builder__touchhide', type: 'text',
       placeholder: '机型名称', title: '机型名称', maxLength: 40,
-      oninput: (ev) => { this._craft.name = String(ev.target.value || '').slice(0, 40); },
+      onfocus: () => { this._nameBefore = this._craft.name; },
+      oninput: (ev) => {
+        if (this._nameBefore !== null) { this._pushHistory(); this._nameBefore = null; }
+        this._craft.name = String(ev.target.value || '').slice(0, 40);
+      },
     });
     add(this.nameInput);
 
@@ -1323,7 +1354,10 @@ export class Builder {
     add(modeWrap);
 
     add(mk({ label: '返回', icon: '↩', kind: 'ghost', title: '返回', onClick: () => this._exit() }));
+    add(mk({ label: '试飞', icon: '🛫', kind: 'primary', className: 'sp2-builder__btn-labeled', title: '用当前机型试飞', onClick: () => this._fly() }));
     add(mk({ label: '新建', icon: '📄', kind: 'ghost', title: '新建空机型', onClick: () => this._newCraft() }));
+    add(mk({ label: '取景', icon: '◩', kind: 'ghost', title: '切换斜视 / 俯视 / 侧视 / 正视 (F)', onClick: () => this._cycleWorkshopView() }));
+    add(mk({ label: '装配', icon: '☷', kind: 'ghost', title: '装配树与选取', onClick: () => this._showAssembly() }));
     add(mk({ label: '载入', icon: '📂', kind: 'ghost', title: '载入库存 / 自建机型', onClick: () => this._openLoadModal() }));
     add(mk({ label: '保存', icon: '💾', kind: 'primary', title: '保存机型 (Ctrl+S)', onClick: () => this._save() }));
     // 扳手：数值微调面板（手机端精调的主要入口）
@@ -1344,7 +1378,6 @@ export class Builder {
     add(el('div', { class: 'sp2-builder__spacer' }));
     add(mk({ label: '导出 JSON', icon: '⬆', kind: 'ghost', className: 'sp2-builder__touchhide', title: '导出当前机型 JSON', onClick: () => this._exportJSON() }));
     add(mk({ label: '导入 JSON', icon: '⬇', kind: 'ghost', className: 'sp2-builder__touchhide', title: '从 JSON 导入机型', onClick: () => this._importJSON() }));
-    add(mk({ label: '试飞', icon: '🛫', kind: 'primary', className: 'sp2-builder__btn-labeled', title: '用当前机型试飞', onClick: () => this._fly() }));
 
     // 触屏：最右侧“零件”按钮（展开底部面板）
     this._moreBtn = el('button', {
@@ -2120,7 +2153,7 @@ export class Builder {
       renderer.setPixelRatio(Math.min(dpr, 2));
       renderer.setSize(Math.max(1, this._stage.clientWidth || 800), Math.max(1, this._stage.clientHeight || 450), false);
       renderer.shadowMap.enabled = true;
-      renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+      renderer.shadowMap.type = THREE.PCFShadowMap;
       renderer.toneMapping = THREE.ACESFilmicToneMapping;
       renderer.toneMappingExposure = 1.05;
     } catch (e) { console.warn('[builder] 渲染器配置失败', e); }
@@ -2150,11 +2183,11 @@ export class Builder {
 
     // 三点布光：主光（投影）+ 侧补光 + 轮廓光
     try {
-      const hemi = new THREE.HemisphereLight(0xbfe6ff, 0x18202a, 1.0);
+      const hemi = new THREE.HemisphereLight(0xc7e8ff, 0x818a95, 1.35);
       scene.add(hemi);
 
       const key = new THREE.DirectionalLight(0xffffff, 2.2);
-      key.position.set(7, 11, 7);
+      key.position.set(7, 11, -7);
       key.castShadow = true;
       key.shadow.mapSize.set(1024, 1024);
       key.shadow.camera.near = 0.5;
@@ -2169,7 +2202,7 @@ export class Builder {
       this._keyLight = key;
 
       const fill = new THREE.DirectionalLight(0x8fc6ff, 0.8);
-      fill.position.set(-9, 5, -4);
+      fill.position.set(-9, 5, 4);
       scene.add(fill);
 
       const rim = new THREE.DirectionalLight(0xffd9a0, 1.0);
@@ -2362,11 +2395,6 @@ export class Builder {
     // 以质心为原点的模型：把 group 放到质心处，子网格世界坐标 == part.pos
     try { pv.group.position.copy(pv.com); } catch (e) { /* 忽略 */ }
 
-    // 螺旋桨基准角（怠速动画用）
-    for (const p of (pv.props || [])) {
-      p.baseRotZ = toNum(p.part?.rot?.[2], 0) * DEG;
-    }
-
     this._preview = pv;
     this._scene?.add(pv.group);
     this._syncPreviewTransforms(craft.parts);
@@ -2428,7 +2456,7 @@ export class Builder {
         box.getCenter(this._orbit.target);
         const size = box.getSize(new THREE.Vector3());
         const r = Math.max(1.2, size.length() * 0.5);
-        this._orbit.dist = clamp(r * 2.4, 4, 300);
+        this._orbit.dist = clamp(r * 2.2, 4, 300);
         this._orbit.target.y = Math.max(this._orbit.target.y, 0.4);
       }
     } catch (e) {
@@ -2436,8 +2464,8 @@ export class Builder {
       this._orbit.target.set(0, 0.8, 0);
       this._orbit.dist = 14;
     }
-    this._orbit.yaw = 0.65;
-    this._orbit.pitch = 0.3;
+    this._orbit.yaw = 2.25;
+    this._orbit.pitch = 0.34;
     this._dirty = true;
   }
 
@@ -2841,6 +2869,13 @@ export class Builder {
       try {
         const c = deepClone(part);
         c.uid = this._allocUid();
+        let parent = this._craft.parts.find(p => p.uid === part.attachedTo);
+        for (const [index, axis] of [[0, 'x'], [1, 'y']]) {
+          if (parent && ps[index] === -1 && Math.abs(parent.pos[index]) >= 0.02) {
+            parent = this._mirrorPartner(parent, axis);
+          }
+        }
+        c.attachedTo = parent?.uid ?? null;
         for (let i = 0; i < 3; i++) {
           c.pos[i] = r3(toNum(part.pos[i], 0) * ps[i]);
           c.rot[i] = normDeg(toNum(part.rot[i], 0) * rs[i]);
@@ -2991,7 +3026,7 @@ export class Builder {
     this._pushHistory();
     try {
       const doomed = this._collectMirrorClosure(sel);
-      this._craft.parts = this._craft.parts.filter((p) => !doomed.has(p));
+      this._craft.parts = repairAttachments(this._craft.parts.filter((p) => !doomed.has(p)));
       this._selUids.clear();
       this._refreshHistoryButtons();
       this._rebuildPreview();
@@ -3105,11 +3140,14 @@ export class Builder {
    * @private
    */
   _computePlacement(cx, cy) {
-    if (!this._camera) return null;
     const defId = this._ghostDef;
     const d = defId ? PART_DEFS[defId] : null;
     const size = Array.isArray(d?.size) ? d.size : [1, 1, 1];
     const step = this._step > 0 ? this._step : 0.25;
+    if (!this._camera) {
+      const last = this._craft.parts.reduce((x, p) => Math.max(x, p.pos[0] + p.size[0] / 2), -size[0] / 2);
+      return { pos: [r3(last + size[0] / 2), size[1] / 2, 0], rot: [0, 0, 0], attached: null };
+    }
     const snap = (v) => Math.round(v / step) * step;
 
     let x = cx, y = cy;
@@ -3141,17 +3179,11 @@ export class Builder {
         try {
           if (h.face) n = h.face.normal.clone().transformDirection(h.object.matrixWorld).normalize();
         } catch (e) { /* 忽略 */ }
-        const ax = Math.abs(n.x), ay = Math.abs(n.y), az = Math.abs(n.z);
-        const out = new THREE.Vector3();
-        let half = size[1] / 2;
-        if (ax >= ay && ax >= az) { out.set(n.x >= 0 ? 1 : -1, 0, 0); half = size[0] / 2; }
-        else if (ay >= az) { out.set(0, n.y >= 0 ? 1 : -1, 0); half = size[1] / 2; }
-        else { out.set(0, 0, n.z >= 0 ? 1 : -1); half = size[2] / 2; }
-        pos = h.point.clone().addScaledVector(out, half + 0.002);
         let o = h.object;
         while (o && !o.userData?.part) o = o.parent;
         attachedPart = o?.userData?.part ?? null;
         attached = attachedPart?.uid ?? null;
+        pos = snapSurface(h.point, n, size, step, attachedPart?.pos || [0, 0, 0]);
       }
     }
 
@@ -3169,25 +3201,11 @@ export class Builder {
       pos = this._camera.position.clone().addScaledVector(dir, Math.max(6, this._orbit.dist * 0.6));
     }
 
-    // ---- 吸附 ----
-    // 贴着已有零件放置时，吸附到「那个零件」的坐标网格上（三轴都对），
-    // 这样新零件和它严丝合缝对齐；否则吸附到世界网格。
-    if (attachedPart && Array.isArray(attachedPart.pos)) {
-      const b = attachedPart.pos;
-      pos.x = b[0] + Math.round((pos.x - b[0]) / step) * step;
-      pos.y = b[1] + Math.round((pos.y - b[1]) / step) * step;
-      pos.z = b[2] + Math.round((pos.z - b[2]) / step) * step;
-    } else {
-      pos.x = snap(pos.x);
-      pos.z = snap(pos.z);
-      pos.y = snap(pos.y);
+    // Free placement uses world grid; surface snap already aligned tangentially.
+    if (attached == null) {
+      pos.set(snap(pos.x), Math.max(size[1] / 2, snap(pos.y)), snap(pos.z));
     }
-    // 吸附到镜像平面（保证左右对称可精确对齐）
-    if (Math.abs(pos.x) < step * 0.49) pos.x = 0;
-
-    const outPos = [r3(pos.x), 0, r3(pos.z)];
-    const groundY = size[1] / 2;
-    outPos[1] = attached != null ? r3(Math.max(step * 0.25, pos.y)) : r3(Math.max(groundY, pos.y));
+    const outPos = pos.toArray().map(r3);
     return { pos: outPos, rot: [0, 0, 0], attached };
   }
 
@@ -3782,7 +3800,7 @@ export class Builder {
           const m = this._mirrorPartner(p, 'x');
           if (m && !this._selUids.has(m.uid)) doomed.add(m);
         }
-        this._craft.parts = this._craft.parts.filter((p) => !doomed.has(p));
+        this._craft.parts = repairAttachments(this._craft.parts.filter((p) => !doomed.has(p)));
         Toast.push(`已移除 ${doomed.size} 个镜像零件`, { kind: 'success', duration: 1500 });
       } else {
         const created = [];
@@ -3840,6 +3858,8 @@ export class Builder {
         ev.preventDefault(); this.setMode('move'); return;
       case 'v': case 'V':
         ev.preventDefault(); this.setMode('view'); return;
+      case 'f': case 'F':
+        ev.preventDefault(); this._cycleWorkshopView(); return;
       case 'n': case 'N':
         ev.preventDefault(); this.toggleNudgePanel(); return;
       case 'ArrowLeft': case 'ArrowRight': case 'ArrowUp': case 'ArrowDown': {
@@ -3885,7 +3905,7 @@ export class Builder {
   /** 根据现有零件同步 uid 计数器 @private */
   _resyncUidSeq() {
     let max = 0;
-    for (const p of (this._craft.parts || [])) if (Number.isFinite(p.uid)) max = Math.max(max, p.uid);
+    for (const p of (this._craft.parts || [])) if (Number.isSafeInteger(p.uid)) max = Math.max(max, p.uid);
     this._uidSeq = Math.max(this._uidSeq, max);
   }
 
@@ -3927,7 +3947,7 @@ export class Builder {
     if (!src || typeof src !== 'object') return null;
     const out = {};
     try {
-      out.id = (typeof src.id === 'string' && src.id) ? src.id : this._newId();
+      out.id = (typeof src.id === 'string' && src.id && !src.builtin) ? src.id : this._newId();
       out.name = (typeof src.name === 'string' && src.name.trim()) ? src.name.slice(0, 40) : '未命名机型';
       out.desc = typeof src.desc === 'string' ? src.desc : '';
       out.type = typeof src.type === 'string' ? src.type : 'plane';
@@ -3938,7 +3958,7 @@ export class Builder {
       const raw = Array.isArray(src.parts) ? src.parts : [];
       // 先确定 uid 上限，避免净化过程中分配冲突
       let maxUid = 0;
-      for (const p of raw) if (p && Number.isFinite(p.uid)) maxUid = Math.max(maxUid, Math.floor(p.uid));
+      for (const p of raw) if (p && Number.isSafeInteger(p.uid) && p.uid <= 1e12) maxUid = Math.max(maxUid, Math.floor(p.uid));
       this._uidSeq = Math.max(this._uidSeq, maxUid);
 
       const seen = new Set();
@@ -3948,7 +3968,7 @@ export class Builder {
         const sp = this._sanitizePart(p, seen);
         if (sp) parts.push(sp); else dropped++;
       }
-      out.parts = parts;
+      out.parts = repairAttachments(parts);
       if (dropped > 0) {
         console.warn('[builder] 忽略无效零件数量：', dropped);
         Toast.push(`已忽略 ${dropped} 个无效零件`, { kind: 'warn' });
@@ -3972,7 +3992,7 @@ export class Builder {
     const def = String(p.def ?? '');
     const d = PART_DEFS[def];
     if (!d) return null;
-    let uid = Number.isFinite(p.uid) ? Math.floor(p.uid) : 0;
+    let uid = Number.isSafeInteger(p.uid) && p.uid <= 1e12 ? p.uid : 0;
     if (uid <= 0 || seen.has(uid)) uid = this._allocUid();
     seen.add(uid);
     const size = toVec3(p.size, d.size).map((v) => Math.max(0.02, Math.abs(v)));
@@ -3981,6 +4001,10 @@ export class Builder {
     let props = {};
     try {
       props = { ...defaultProps(def), ...(p.props && typeof p.props === 'object' ? p.props : {}) };
+      // Accept finite legacy values outside current UI sliders; drop malformed values.
+      for (const q of d.props || []) if (typeof props[q.key] !== 'number' || !Number.isFinite(props[q.key])) {
+        props[q.key] = q.default;
+      }
     } catch (e) { props = {}; }
     return {
       uid,
@@ -4003,6 +4027,43 @@ export class Builder {
         { label: '新建', kind: 'primary', onClick: () => { this._pushHistory(); this._adoptCraft(this._blankCraft()); this._refreshPanels(); this._dirty = true; } },
         { label: '取消', kind: 'ghost' },
       ],
+    });
+    modal.open();
+  }
+
+  /** Inspect attachment topology, including parts hidden inside the fuselage. */
+  _showAssembly() {
+    const children = new Map();
+    for (const p of this._craft.parts) {
+      const bucket = children.get(p.attachedTo) ?? [];
+      bucket.push(p); children.set(p.attachedTo, bucket);
+    }
+    const items = [];
+    const pending = (children.get(null) || []).slice().reverse().map(p => [p, 0]);
+    const seen = new Set();
+    while (pending.length) {
+      const [p, level] = pending.pop();
+      if (seen.has(p.uid)) continue;
+      seen.add(p.uid);
+      items.push({
+        id: String(p.uid), label: `${'↳ '.repeat(Math.min(5, level))}${PART_DEFS[p.def]?.name || p.def} #${p.uid}`,
+        sub: p.attachedTo == null ? '独立零件' : `连接至 #${p.attachedTo}`,
+      });
+      for (const child of (children.get(p.uid) || []).slice().reverse()) pending.push([child, level + 1]);
+    }
+    if (!items.length) { Toast.push('没有零件可检查', { kind: 'info' }); return; }
+    let picked = String(this.selectedParts()[0]?.uid ?? items[0].id);
+    const list = new ListBox({ items, onChange: id => { picked = id; } });
+    list.select(picked, false);
+    const modal = new Modal({
+      title: '装配树',
+      content: el('div', { class: 'sp2-builder__col' }, [
+        el('p', { text: '连接关系用于编辑与检查。移动父零件不会改变子零件的坐标。' }), list.el,
+      ]),
+      buttons: [{ label: '选择零件', kind: 'primary', onClick: () => {
+        const part = this._craft.parts.find(p => String(p.uid) === picked);
+        if (part) this._toggleSelect(part, false);
+      } }, { label: '关闭', kind: 'ghost' }],
     });
     modal.open();
   }
@@ -4060,7 +4121,8 @@ export class Builder {
       if (!found) { Toast.push('找不到该机型', { kind: 'error' }); return; }
       const clean = this._sanitizeCraft(deepClone(found));
       if (!clean) { Toast.push('机型数据无效', { kind: 'error' }); return; }
-      this.open(clean);   // open 会重置撤销栈并重新取景
+      this.setCraft(clean);
+      this._frameCraft();
       Toast.push('已载入：' + clean.name, { kind: 'success' });
       modal?.close();
     };
@@ -4086,7 +4148,10 @@ export class Builder {
         Toast.push('宿主未提供 onSave，机型未保存。', { kind: 'warn' });
         return;
       }
-      this.opts.onSave(this._craft);
+      if (this.opts.onSave(this._craft) === false) {
+        Toast.push('未写入存档：存储已满或被禁用。可用「导出 JSON」备份。', { kind: 'error' });
+        return;
+      }
       Toast.push('已保存：' + (this._craft.name || '未命名机型'), { kind: 'success' });
     } catch (e) {
       console.warn('[builder] 保存失败', e);
@@ -4102,11 +4167,10 @@ export class Builder {
       try {
         const offset = Math.max(this._step, 0.25) * 4;
         const created = [];
-        for (const p of sel) {
-          const c = deepClone(p);
-          c.uid = this._allocUid();
+        const copies = new Map(sel.map(p => [p.uid, { ...deepClone(p), uid: this._allocUid() }]));
+        for (const c of copies.values()) {
           c.pos[0] = r3(toNum(c.pos[0], 0) + offset);
-          c.attachedTo = null;
+          c.attachedTo = copies.get(c.attachedTo)?.uid ?? null;
           created.push(c);
           for (const m of this._symmetryCopies(c)) created.push(m);
         }

@@ -13,7 +13,9 @@ import { existsSync } from 'node:fs';
 import { join, resolve, relative } from 'node:path';
 
 const ROOT = resolve(new URL('..', import.meta.url).pathname);
-const DIST = join(ROOT, 'dist');
+const offline = process.argv.includes('--offline');
+const outputName = offline ? 'dist-offline' : 'dist';
+const DIST = join(ROOT, outputName);
 
 /** 运行时必须的文件/目录 */
 const INCLUDE = ['index.html', 'favicon.ico', 'src', 'vendor', 'media'];
@@ -57,6 +59,15 @@ for (const entry of INCLUDE) {
   copied++;
 }
 
+if (offline) {
+  const entry = join(DIST, 'index.html');
+  const html = await readFile(entry, 'utf8');
+  const localHtml = html.replace(/^\s*<script src="https:\/\/gamesvibe[.]app\/sdk\/v3\/vibehub[.]js"[^>]*><\/script>\s*$/m,
+    '  <!-- Offline build: no external SDK request. -->');
+  if (localHtml === html) throw new Error('Offline build could not identify the optional SDK tag');
+  await writeFile(entry, localHtml, 'utf8');
+}
+
 // 安全审计：部署目录里不允许出现被禁内容
 const files = await walk(DIST);
 const bad = files.filter((f) => {
@@ -81,6 +92,6 @@ const total = (await Promise.all(files.map(async (f) => (await stat(join(DIST, f
 await writeFile(join(DIST, 'build-info.txt'),
   `name: ${pkg.name}\nversion: ${pkg.version}\nbuilt: ${new Date().toISOString()}\nfiles: ${files.length}\n`, 'utf8');
 
-console.log(`✅ dist/ 构建完成：${files.length} 个文件，${(total / 1024 / 1024).toFixed(2)} MiB，用时 ${Date.now() - t0}ms`);
+console.log(`✅ ${outputName}/ 构建完成：${files.length} 个文件，${(total / 1024 / 1024).toFixed(2)} MiB，用时 ${Date.now() - t0}ms`);
 console.log('   顶层 index.html：有');
 console.log('   入口目录：' + INCLUDE.filter((e) => existsSync(join(DIST, e))).join(', '));

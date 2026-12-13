@@ -89,10 +89,14 @@ export class SaveManager {
   getBest(mapId, mode) { return this.profile.best[`${mapId}:${mode}`] || null; }
 
   addCustomCraft(craft) {
-    const arr = this.profile.customCrafts;
-    const i = arr.findIndex((c) => c.id === craft.id);
-    if (i >= 0) arr[i] = deepClone(craft); else arr.push(deepClone(craft));
-    this.save();
+    const next = this.profile.customCrafts.slice();
+    const i = next.findIndex((c) => c.id === craft.id);
+    const copy = deepClone(craft);
+    if (i >= 0) next[i] = copy; else next.push(copy);
+    const profile = { ...this.profile, customCrafts: next };
+    if (!store.set(KEY, profile)) return false;
+    this.profile.customCrafts = next;
+    return true;
   }
   removeCustomCraft(id) {
     this.profile.customCrafts = this.profile.customCrafts.filter((c) => c.id !== id);

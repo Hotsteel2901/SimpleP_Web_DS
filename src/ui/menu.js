@@ -148,6 +148,8 @@ export class UI {
     };
     grid.appendChild(mk('▶', '开始飞行', '选择地图与任务，驾驶你的飞机出发。', () => this.mapSelect()));
     grid.appendChild(mk('🔧', '机库 / 建造', '用程序化零件拼出任何能飞的东西。', () => this.app.openBuilder()));
+    const recovery = this.app.recoverableTrial?.();
+    if (recovery) grid.appendChild(mk('↶', '恢复试飞草稿', recovery.name || '未命名机型', () => this.app.openBuilder(recovery)));
     grid.appendChild(mk('⚙', '设置', '画质、音量、操纵方式与单位。', () => this.settings()));
     grid.appendChild(mk('📖', '操作说明', '键位表与飞行小贴士。', () => this.help()));
     grid.appendChild(mk('📦', '载具库', '浏览库存机型与自建机型。', () => this.craftLibrary()));
@@ -406,10 +408,10 @@ export class UI {
     }
     const col = el('div', { class: 'sp2-row' });
     col.appendChild(new Button({ label: '▶ 继续飞行', kind: 'primary', onClick: () => this.resume() }).el);
-    col.appendChild(new Button({ label: '🔧 机库', kind: 'ghost', onClick: () => this.app.openBuilder(this.app.currentCraft, true) }).el);
+    col.appendChild(new Button({ label: this.app._trial ? '🔧 返回编辑' : '🔧 机库', kind: 'ghost', onClick: () => this.app.openBuilder(this.app.currentCraft, true) }).el);
     col.appendChild(new Button({ label: '↻ 重新开始', kind: 'ghost', onClick: () => this.app.restartFlight() }).el);
     col.appendChild(new Button({ label: '⚙ 设置', kind: 'ghost', onClick: () => this.settings() }).el);
-    col.appendChild(new Button({ label: '⌂ 返回主菜单', kind: 'ghost', onClick: () => this.app.quitToMenu() }).el);
+    if (!this.app._trial) col.appendChild(new Button({ label: '⌂ 返回主菜单', kind: 'ghost', onClick: () => this.app.quitToMenu() }).el);
     this.inner.appendChild(col);
   }
   resume() { this.hide(); this.app.resumeGame?.(); }

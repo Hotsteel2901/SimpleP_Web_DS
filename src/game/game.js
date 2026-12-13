@@ -149,7 +149,7 @@ export class Game extends Emitter {
       this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
       this.renderer.toneMappingExposure = 1.05;
       this.renderer.shadowMap.enabled = this.quality >= 1 && opts.shadows !== false;
-      this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+      this.renderer.shadowMap.type = THREE.PCFShadowMap;
     }
 
     this.scene = new THREE.Scene();

@@ -7,6 +7,7 @@
  * 约定：机头朝 -Z，Y 向上。
  */
 import * as THREE from 'three';
+import { loft, skin, noseSkin, cockpitSkin, spinner, wheelSkin } from './workshop-geometry.js';
 import { clamp, DEG, makePaintTexture, makeWindowTexture, makePanelTextures } from '../core/util.js';
 
 /* ================================================================== 分类 */
@@ -119,28 +120,39 @@ function nacaProfile(thick = 0.12, camber = 0.02, camberPos = 0.4, steps = 14) {
  * @returns {THREE.BufferGeometry}
  */
 export function wingGeometry(span, chord, thick = 0.12, taper = 1, sweep = 0, dihedral = 0, camber = 0.02) {
-  const { top, bot } = nacaProfile(thick, camber);
-  const shape = new THREE.Shape();
-  shape.moveTo(top[0].x, top[0].y);
-  for (let i = 1; i < top.length; i++) shape.lineTo(top[i].x, top[i].y);
-  for (let i = bot.length - 1; i >= 0; i--) shape.lineTo(bot[i].x, bot[i].y);
-  shape.closePath();
-  const geo = new THREE.ExtrudeGeometry(shape, { depth: span, bevelEnabled: false, curveSegments: 2 });
-  geo.translate(0, 0, -span / 2);
-  geo.scale(chord, chord, 1);
-  geo.rotateY(-Math.PI / 2);            // 弦向 x(0=前缘) -> +Z，展向 -> X
-  geo.translate(0, 0, -chord * 0.5);    // 让弦中心落在零件原点（前缘 -c/2 / 后缘 +c/2）
-  // 后掠 / 上反角 / 收缩：按展向位置变形顶点
-  const pos = geo.attributes.position;
-  for (let i = 0; i < pos.count; i++) {
-    const x = pos.getX(i), y = pos.getY(i), z = pos.getZ(i);
-    const s = span > 1e-6 ? Math.abs(x) / (span / 2) : 0; // 0 根部 -> 1 翼尖
-    const taperF = 1 - (1 - taper) * s;
-    const nz = z * taperF + sweep * s;   // 正后掠 = 翼尖向后
-    const ny = y + Math.tan(dihedral * DEG) * Math.abs(x);
-    pos.setXYZ(i, x, ny, nz);
+  const { top, bot } = nacaProfile(thick, camber, 0.4, 10);
+  // Exact center station is essential: tip-only extrusion produces flat
+  // dihedral and makes taper/sweep apply equally to the whole wing.
+  const contour = [...top, ...bot.slice(1, -1).reverse()];
+  const xyz = [], uv = [], ix = [], n = contour.length;
+  for (const u of [-1, 0, 1]) {
+    const f = Math.abs(u), x = span * 0.5 * u, c = chord * (1 - (1 - taper) * f);
+    for (const p of contour) {
+      xyz.push(x, p.y * c + Math.tan(dihedral * DEG) * Math.abs(x), (p.x - 0.5) * c + sweep * f);
+      uv.push((u + 1) / 2, p.x);
+    }
   }
-  geo.computeVertexNormals();
+  for (let r = 0; r < 2; r++) for (let i = 0; i < n; i++) {
+    const a = r * n + i, b = r * n + (i + 1) % n;
+    ix.push(a, b, a + n, b, b + n, a + n);
+  }
+  // In this contour (top leading→trailing) +X sees a counterclockwise loop.
+  for (const r of [0, 2]) {
+    const off = xyz.length / 3;
+    for (let i = 0; i < n; i++) {
+      const base = (r * n + i) * 3;
+      xyz.push(xyz[base], xyz[base + 1], xyz[base + 2]);
+      uv.push(contour[i].x, contour[i].y + 0.5);
+    }
+    for (let i = 1; i < n - 1; i++) {
+      if (r) ix.push(off, off + i, off + i + 1);
+      else ix.push(off, off + i + 1, off + i);
+    }
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(xyz, 3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
+  geo.setIndex(ix); geo.computeVertexNormals();
   return geo;
 }
 
@@ -162,18 +174,14 @@ export const PART_DEFS = {
   /* ---------------------------------------------------------- 座舱 */
   cockpit_jet: {
     id: 'cockpit_jet', name: '喷气座舱', cat: 'cockpit', size: [1.1, 1.1, 2.6], mass: 80, cost: 1400, hp: 140, color: 0x2b3440,
-    geo: (s) => {
-      const g = box(s[0], s[1], s[2]);
-      const glass = box(s[0] * 0.86, s[1] * 0.5, s[2] * 0.55);
-      glass.translate(0, s[1] * 0.22, -s[2] * 0.2);
-      return [g, glass];
-    },
+    geo: (s) => cockpitSkin(s, true),
     glassIndex: 1,
     aero: (s) => ({ type: 'body', area: s[0] * s[1], cd0: 0.06 }),
   },
   cockpit_prop: {
     id: 'cockpit_prop', name: '螺旋桨座舱', cat: 'cockpit', size: [1.2, 1.3, 2.2], mass: 85, cost: 1200, hp: 130, color: 0x3a4652,
-    geo: (s) => [box(s[0], s[1], s[2]), (() => { const g = cyl(s[0] * 0.42, s[0] * 0.9, 12); g.rotateZ(Math.PI / 2); g.translate(0, s[1] * 0.55, 0); return g; })()],
+    geo: (s) => cockpitSkin(s, false),
+    glassIndex: 1,
     aero: (s) => ({ type: 'body', area: s[0] * s[1], cd0: 0.07 }),
   },
   cockpit_open: {
@@ -191,33 +199,51 @@ export const PART_DEFS = {
   /* ---------------------------------------------------------- 机身 */
   fuselage_block: {
     id: 'fuselage_block', name: '方形机身', cat: 'fuselage', size: [1.2, 1.2, 2.0], mass: 55, cost: 320, hp: 200, color: 0xd7dde3,
-    geo: (s) => box(s[0], s[1], s[2]),
+    geo: (s) => skin(s),
     aero: (s) => ({ type: 'body', area: s[0] * s[1], cd0: 0.05 }),
   },
   fuselage_round: {
     id: 'fuselage_round', name: '圆形机身', cat: 'fuselage', size: [1.2, 1.2, 2.4], mass: 52, cost: 340, hp: 190, color: 0xdfe4ea,
-    geo: (s) => { const g = cyl(Math.min(s[0], s[1]) / 2, s[2], 16); g.scale(1, 1, 1); return g; },
-    aero: (s) => ({ type: 'body', area: Math.PI / 4 * Math.min(s[0], s[1]) ** 2, cd0: 0.04 }),
+    geo: (s) => skin(s, 1),
+    aero: (s) => ({ type: 'body', area: Math.PI / 4 * s[0] * s[1], cd0: 0.04 }),
   },
   nose_cone: {
     id: 'nose_cone', name: '机鼻锥', cat: 'fuselage', size: [1.1, 1.1, 1.6], mass: 55, cost: 240, hp: 120, color: 0xe6ebf0,
-    geo: (s) => noseCone(Math.max(s[0], s[1]) / 2, s[2], 16),
-    aero: (s) => ({ type: 'body', area: Math.PI / 4 * Math.max(s[0], s[1]) ** 2, cd0: 0.03 }),
+    geo: (s) => noseSkin(s),
+    aero: (s) => ({ type: 'body', area: Math.PI / 4 * s[0] * s[1], cd0: 0.03 }),
   },
   tail_cone: {
     id: 'tail_cone', name: '尾锥', cat: 'fuselage', size: [1.0, 1.0, 1.8], mass: 45, cost: 200, hp: 110, color: 0xe6ebf0,
-    geo: (s) => { const g = noseCone(Math.max(s[0], s[1]) / 2, s[2], 16); g.rotateX(Math.PI); return g; },
+    geo: (s) => noseSkin(s, true),
     aero: (s) => ({ type: 'body', area: 0.8 * (s[0] * s[1]), cd0: 0.08 }),
   },
   fuselage_half: {
     id: 'fuselage_half', name: '半高机身', cat: 'fuselage', size: [1.4, 0.6, 2.0], mass: 60, cost: 260, hp: 160, color: 0xd7dde3,
-    geo: (s) => box(s[0], s[1], s[2]),
+    geo: (s) => skin(s),
     aero: (s) => ({ type: 'body', area: s[0] * s[1], cd0: 0.06 }),
   },
   boom: {
     id: 'boom', name: '尾撑杆', cat: 'fuselage', size: [0.3, 0.3, 3.0], mass: 26, cost: 120, hp: 90, color: 0xb9c2cc,
     geo: (s) => cyl(Math.min(s[0], s[1]) / 2, s[2], 10),
     aero: (s) => ({ type: 'body', area: 0.09, cd0: 0.04 }),
+  },
+
+  fuselage_loft: {
+    id: 'fuselage_loft', name: '可调截面机身', cat: 'fuselage', size: [1.2, 1, 2.4],
+    mass: 55, cost: 380, hp: 170, color: 0xdbe5e3,
+    props: [
+      { key: 'front', label: '前截面', min: 0.15, max: 1.5, step: 0.05, default: 1 },
+      { key: 'rear', label: '后截面', min: 0.15, max: 1.5, step: 0.05, default: 0.75 },
+      { key: 'roundness', label: '圆角', min: 0.3, max: 1, step: 0.05, default: 0.65 },
+      { key: 'offset', label: '尾端抬升', min: -0.5, max: 0.5, step: 0.05, default: 0 },
+    ],
+    geo: (s, p) => {
+      const f = p.front ?? 1, r = p.rear ?? 0.75, y = p.offset ?? 0;
+      return loft(s, [[-0.5, f, f], [-0.28, f * 0.8 + 0.2, f * 0.8 + 0.2],
+        [0, 1, 1, 0, y * 0.2], [0.28, (1 + r) / 2, (1 + r) / 2, 0, y * 0.6],
+        [0.5, r, r, 0, y]], p.roundness ?? 0.65);
+    },
+    aero: (s, p) => ({ type: 'body', area: 0.82 * s[0] * s[1] * Math.max(1, p.front ?? 1, p.rear ?? 0.75) ** 2, cd0: 0.05 }),
   },
 
   /* ---------------------------------------------------------- 机翼 */
@@ -324,7 +350,7 @@ export const PART_DEFS = {
       { key: 'power', label: '排量/功率', min: 0.5, max: 2.5, step: 0.05, default: 1 },
     ],
     geo: (s, p) => {
-      const parts = [cyl(Math.min(s[0], s[1]) * 0.45, s[2], 12)];
+      const parts = [loft(s, [[-0.5,0.78,0.79],[-0.38,0.99,0.99],[0.38,1,1],[0.5,0.83,0.84]], 0.56, 12)];
       const n = Math.round(clamp(p.cylinders ?? 4, 2, 12));
       for (let i = 0; i < n; i++) {
         const a = (i / n) * Math.PI * 2;
@@ -359,7 +385,7 @@ export const PART_DEFS = {
   engine_turboprop: {
     id: 'engine_turboprop', name: '涡桨发动机', cat: 'power', size: [0.9, 0.9, 2.0], mass: 260, cost: 4400, hp: 140, color: 0x39424e,
     props: [{ key: 'power', label: '功率等级', min: 0.5, max: 2.5, step: 0.05, default: 1 }],
-    geo: (s) => [cyl(Math.min(s[0], s[1]) / 2, s[2], 14), noseCone(Math.min(s[0], s[1]) / 2 * 0.8, s[2] * 0.4, 12)],
+    geo: (s) => loft(s, [[-0.5,0.54,0.58],[-0.37,0.87,0.88],[-0.06,1,1],[0.31,0.92,0.96],[0.5,0.63,0.70]], 0.86),
     engine: (s, p) => { const pw = 160000 * (p.power ?? 1); return { type: 'turboprop', power: pw, staticThrust: pw / 30, vMax: 155, maxRpm: 2000, propRadius: 1.4, fuelRate: 0.016 * (p.power ?? 1) }; },
   },
   engine_electric: {
@@ -371,17 +397,7 @@ export const PART_DEFS = {
   propeller: {
     id: 'propeller', name: '螺旋桨', cat: 'power', size: [0.25, 1.2, 1.2], mass: 34, cost: 420, hp: 60, color: 0x22262c,
     props: [{ key: 'blades', label: '桨叶数', min: 2, max: 6, step: 1, default: 3 }],
-    geo: (s, p) => {
-      const n = Math.round(clamp(p.blades ?? 3, 2, 6));
-      const arr = [cyl(s[0] * 0.5, s[0] * 1.2, 8)];
-      for (let i = 0; i < n; i++) {
-        const g = wingGeometry(s[1], s[1] * 0.22, 0.12, 0.6, 0, 0, 0.04);
-        g.rotateZ((i / n) * Math.PI * 2);
-        g.scale(1, 1, 1);
-        arr.push(g);
-      }
-      return arr;
-    },
+    geo: (s, p) => spinner(s, Math.round(clamp(p.blades ?? 3, 2, 6))),
     isPropeller: true,
   },
   ducted_fan: {
@@ -408,15 +424,13 @@ export const PART_DEFS = {
     props: [{ key: 'wheelSize', label: '机轮直径', min: 0.24, max: 0.9, step: 0.02, default: 0.44 }],
     geo: (s, p) => {
       const wr = (p.wheelSize ?? 0.44) / 2;
-      const strut = box(s[0], s[1] * 0.78, s[2]);
+      const strut = skin([s[0], s[1] * 0.78, s[2]], 0.58);
       strut.translate(0, s[1] * 0.11, 0);
       const axle = box(s[0] * 0.5, s[0] * 0.5, s[2] * 2.2);
       axle.translate(0, -s[1] * 0.39, 0);
-      const wheel = new THREE.CylinderGeometry(wr, wr, s[0] * 1.5, 14);
-      wheel.rotateZ(Math.PI / 2);
-      wheel.translate(0, -s[1] * 0.39, 0);
-      return [strut, axle, wheel];
+      return [strut, axle, ...wheelSkin(wr, s[0] * 1.5, -s[1] * 0.39)];
     },
+    tireIndex: 2, hubIndex: 3,
     gear: (s, p) => ({ radius: s[1] * 0.39 + (p.wheelSize ?? 0.44) / 2, travel: 0.26, stiffness: 34000, damping: 6800, retractable: false }),
   },
   gear_retract: {
@@ -424,21 +438,20 @@ export const PART_DEFS = {
     props: [{ key: 'wheelSize', label: '机轮直径', min: 0.24, max: 1.0, step: 0.02, default: 0.5 }],
     geo: (s, p) => {
       const wr = (p.wheelSize ?? 0.5) / 2;
-      const strut = box(s[0], s[1] * 0.8, s[2]);
+      const strut = skin([s[0], s[1] * 0.8, s[2]], 0.58);
       strut.translate(0, s[1] * 0.1, 0);
       const door = box(s[0] * 0.5, s[1] * 0.8, s[2] * 0.4);
       door.translate(s[0] * 0.7, s[1] * 0.1, 0);
-      const wheel = new THREE.CylinderGeometry(wr, wr, s[0] * 1.5, 14);
-      wheel.rotateZ(Math.PI / 2);
-      wheel.translate(0, -s[1] * 0.4, 0);
-      return [strut, door, wheel];
+      return [strut, door, ...wheelSkin(wr, s[0] * 1.5, -s[1] * 0.4)];
     },
+    tireIndex: 2, hubIndex: 3,
     gear: (s, p) => ({ radius: s[1] * 0.4 + (p.wheelSize ?? 0.5) / 2, travel: 0.34, stiffness: 42000, damping: 8200, retractable: true }),
   },
   wheel: {
     id: 'wheel', name: '轮胎', cat: 'gear', size: [0.22, 0.6, 0.6], mass: 26, cost: 180, hp: 60, color: 0x1b1e22,
     props: [{ key: 'size', label: '轮胎直径', min: 0.3, max: 1.6, step: 0.05, default: 0.6 }],
-    geo: (s, p) => { const r = (p.size ?? 0.6) / 2; const g = new THREE.CylinderGeometry(r, r, s[0], 16); g.rotateZ(Math.PI / 2); return g; },
+    geo: (s, p) => wheelSkin((p.size ?? 0.6) / 2, s[0]),
+    tireIndex: 0, hubIndex: 1,
     gear: (s, p) => ({ radius: (p.size ?? 0.6) / 2, travel: 0.18, stiffness: 26000, damping: 5200, retractable: false, powered: true }),
   },
   ski: {
@@ -637,6 +650,10 @@ export function buildPartMesh(part, opts = {}) {
       mat = getMaterial({ color: 0x9ec8e8, metalness: 0.9, roughness: 0.04, opacity: 0.42, side: THREE.DoubleSide });
     } else if (d.light && i === 0) {
       mat = new THREE.MeshStandardMaterial({ color: color, emissive: color, emissiveIntensity: 2.6, metalness: 0.2, roughness: 0.25 });
+    } else if (i === d.tireIndex) {
+      mat = getMaterial({ color: 0x20252b, metalness: 0.0, roughness: 0.93 });
+    } else if (i === d.hubIndex) {
+      mat = getMaterial({ color: 0xa8b2bc, metalness: 0.65, roughness: 0.38 });
     } else if (d.isPropeller && i > 0) {
       mat = getMaterial({ color: 0x1c2026, metalness: 0.5, roughness: 0.35, detail: detailOn });
     } else if (opts.painted !== false) {

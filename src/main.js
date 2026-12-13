@@ -20,7 +20,8 @@ import { vibeHubAvailable } from './net/vibehub.js';
 
 /** 项目 slug（与 vibehub list / SDK init work / --slug 一致） */
 const VIBEHUB_WORK = 'simpleplanes2';
-import { clamp, fmt, store } from './core/util.js';
+const TRIAL_RECOVERY_KEY = 'sp2.workshop.trialDraft.v1';
+import { clamp, deepClone, fmt, store } from './core/util.js';
 
 /** HUD / Builder 采用动态导入，缺失时游戏仍可运行 */
 let HUDClass = null, BuilderClass = null, TouchControlsClass = null;
@@ -255,12 +256,12 @@ class App {
   }
 
   /* ------------------------------------------------------------ 飞行 */
-  async startFlight(craftId, mapId, missionDef) {
+  async startFlight(craftId, mapId, missionDef, draft = null) {
     // 防连点：正在加载时忽略重复请求，避免两个世界互相踩踏
     if (this.state === 'loading') return;
     this._flightToken = (this._flightToken || 0) + 1;
     const token = this._flightToken;
-    const craft = this.allCrafts().find((c) => c.id === craftId) || this.stock[0];
+    const craft = draft || this.allCrafts().find((c) => c.id === craftId) || this.stock[0];
     const map = getMap(mapId);
     this.currentCraft = craft;
     this.currentMap = mapId;
@@ -280,6 +281,7 @@ class App {
       console.error('[main] 世界加载失败', e);
       Toast.push('世界加载失败：' + e.message, { kind: 'error', duration: 6 });
       this.ui.loadingDone();
+      if (draft && this._trial) { this.returnFromTrial(); return; }
       this.setState('menu');
       this.ui.mainMenu();
       return;
@@ -289,12 +291,18 @@ class App {
     const assist = save.settings.assist;
 
     const air = this.airStart || this.currentMissionDef.mode === 'race' || this.currentMissionDef.mode === 'combat';
-    this.game.spawnPlayerAircraft(craft, {
+    try { this.game.spawnPlayerAircraft(craft, {
       air,
       height: this.currentMissionDef.mode === 'race' ? 380 : 650,
       speed: this.currentMissionDef.mode === 'race' ? 120 : 150,
       assist,
-    });
+    }); } catch (e) {
+      console.error('[main] 飞机加载失败', e);
+      Toast.push('飞机加载失败，草稿未覆盖存档', { kind: 'error' });
+      this.ui.loadingDone();
+      if (draft && this._trial) this.returnFromTrial(); else this.quitToMenu();
+      return;
+    }
 
     this.game.startMission(this.currentMissionDef);
     this.game.sandbox = this.currentMissionDef.mode === 'sandbox';
@@ -330,10 +338,11 @@ class App {
   restartFlight() {
     const craft = this.currentCraft?.id, map = this.currentMap, mission = this.currentMissionDef;
     this.game.unloadWorld();
-    this.startFlight(craft, map, mission);
+    this.startFlight(craft, map, mission, this._trial?.draft || null);
   }
 
   quitToMenu() {
+    this._trial = null;
     this.showTouchControls(false);
     this.game.unloadWorld();
     this.game.paused = true;
@@ -345,6 +354,7 @@ class App {
   }
 
   onMissionFinished(mission) {
+    if (this._trial) return;
     if (this._resultShown) return;
     this._resultShown = true;
     const map = this.game.mapDef;
@@ -366,8 +376,9 @@ class App {
   }
 
   /* ------------------------------------------------------------ 机库 */
-  async openBuilder(craft = null, fromPause = false) {
+  async openBuilder(craft = null, fromPause = false, workshop = null) {
     if (!BuilderClass) { Toast.push('建造器模块不可用', { kind: 'error' }); return; }
+    if (this._trial && fromPause) { this.returnFromTrial(); return; }
     this._builderReturn = fromPause ? 'flight' : 'menu';
     if (fromPause) this.game.paused = true;
     this._builderKeepOpen = true;
@@ -381,15 +392,46 @@ class App {
         container: host,
         getCrafts: () => save.profile.customCrafts,
         onExit: () => this.closeBuilder(),
-        onSave: (c) => { save.addCustomCraft(c); Toast.push(`已保存「${c.name}」`, { kind: 'success' }); },
-        onFly: (c) => { save.addCustomCraft(c); this.closeBuilder(true).then(() => this.startFlight(c.id, this.currentMap, this.currentMissionDef)); },
+        onSave: (c) => {
+          if (!save.addCustomCraft(c)) return false;
+          if (this.recoverableTrial()?.id === c.id) store.del(TRIAL_RECOVERY_KEY);
+          return true;
+        },
+        onFly: () => this.startWorkshopTrial(),
       });
     }
-    this.builder.open(craft || undefined);
+    this.builder.open(craft || undefined, workshop);
     this._builderKeepOpen = false;
     this.ui.hide();
     try { audio.playMusic('hangar'); } catch { }
     document.body.classList.add('sp2-menu-open');
+  }
+
+  /** Separate free flight: leave the saved design and editor undo stack untouched. */
+  startWorkshopTrial() {
+    if (this.state !== 'builder' || !this.builder?.craft?.parts?.length) return;
+    const draft = deepClone(this.builder.craft);
+    this._trial = { draft, workshop: this.builder.captureSession() };
+    if (!store.set(TRIAL_RECOVERY_KEY, draft)) {
+      Toast.push('试飞草稿仅在本次页面有效：浏览器未允许写入恢复副本。', { kind: 'warn' });
+    }
+    this.builder.close();
+    return this.startFlight(draft.id, this.currentMap, { mode: 'free' }, draft);
+  }
+
+  recoverableTrial() {
+    const draft = store.get(TRIAL_RECOVERY_KEY, null);
+    return draft && Array.isArray(draft.parts) && draft.parts.length ? draft : null;
+  }
+
+  returnFromTrial() {
+    const trial = this._trial;
+    if (!trial) return;
+    this._trial = null;
+    this.showTouchControls(false);
+    this.game.unloadWorld();
+    this.game.paused = true;
+    return this.openBuilder(trial.draft, false, trial.workshop);
   }
 
   async closeBuilder(fly = false) {
@@ -701,11 +743,6 @@ class App {
     requestAnimationFrame(() => this.loop());
   }
 
-  onResize() {
-    this.game.resize();
-    this.hud?.resize();
-    this.builder?.resize();
-  }
 }
 
 /* ================================================================== 启动 */

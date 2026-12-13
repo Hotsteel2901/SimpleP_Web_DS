@@ -339,6 +339,29 @@ export const chadParts = () => [
   P('parachute', [0, 1.75, 0.2]),
 ];
 
+/* ================================================================== Original civilian workshop example */
+export const tidelineParts = () => {
+  const body = '#dee7dc', teal = '#147a7b', sun = '#e7a44a';
+  const p = skyTrainerParts();
+  for (const part of p) {
+    if (['cockpit_prop', 'fuselage_block'].includes(part.def)) part.color = body;
+    if (['wing', 'tailplane'].includes(part.def)) part.color = teal;
+    if (['nose_cone', 'fin'].includes(part.def)) part.color = sun;
+    if (part.def === 'tail_cone') {
+      part.def = 'fuselage_loft';
+      part.color = body;
+      part.props = { front: 1.08, rear: 0.4, roundness: 0.62, offset: 0.12 };
+    }
+  }
+  const hull = p.find(part => part.def === 'fuselage_block');
+  const engine = p.find(part => part.def === 'engine_prop');
+  const spinner = p.find(part => part.def === 'nose_cone');
+  for (const part of p) if (part !== hull) {
+    part.attachedTo = part.def === 'propeller' ? spinner.uid : part.def === 'nose_cone' ? engine.uid : hull.uid;
+  }
+  return p;
+};
+
 /* ================================================================== 导出 */
 export function stockCrafts() {
   return [
@@ -354,6 +377,7 @@ export function stockCrafts() {
     defineCraft('Forklift', forkliftParts(), { builtin: true, type: 'car', desc: '电动叉车，低速高扭矩。' }),
     defineCraft('Speedboat', boatParts(), { builtin: true, type: 'boat', desc: '快艇，在水面高速滑行。' }),
     defineCraft('Major Chad', chadParts(), { builtin: true, type: 'mascot', desc: '可操作吉祥物，用脚丈量世界。' }),
+    defineCraft('Tideline · 潮线', tidelineParts(), { id: 'workshop-tideline', builtin: true, type: 'plane', desc: '原创民用教练机 · 青绿翼面、金色尾翼、可调截面尾段。' }),
   ];
 }
 
